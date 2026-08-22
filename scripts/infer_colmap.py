@@ -850,6 +850,7 @@ def save_outputs(
     save_images=True, save_ply=False, save_depth=False,
     context_image_names=None, context_images=None,
     visualization_dump=None, rendered_depth=None, max_save_images=10,
+    align_ply_to_view_idx=None, save_ply_cameras=True,
 ):
     """Save rendered images, depth maps, and Gaussians (PLY)."""
     os.makedirs(output_dir, exist_ok=True)
@@ -944,20 +945,37 @@ def save_outputs(
 
             ply_path = Path(output_dir) / "gaussians.ply"
             Vc = batch["context"]["extrinsics"].shape[1]
-            mid_idx = Vc // 2
+            extrinsics = batch["context"]["extrinsics"][0]
             export_ply(
-                batch["context"]["extrinsics"][0, mid_idx],
+                extrinsics,
                 gaussians.means[0],
                 gaussians.scales[0],
                 gaussians.rotations[0],
                 gaussians.harmonics[0],
                 gaussians.opacities[0],
                 ply_path,
-                align_to_view=True,
+                align_idx=align_ply_to_view_idx,
             )
             print(f"Saved Gaussian PLY to {ply_path}")
+
+            if align_ply_to_view_idx is not None:
+                # normalize extrinsics relative to aligned view
+                extrinsics = extrinsics[align_ply_to_view_idx].inverse()[None] @ extrinsics 
+
+            if save_ply_cameras:
+                cams = {
+                    "convention": "opencv",
+                    "extrinsics_kind": "w2c",
+                    "extrinsics": extrinsics.inverse().detach().cpu().tolist(),
+                    "intrinsics_normalized": True,
+                    "intrinsics": batch["context"]["intrinsics"][0].detach().cpu().tolist(),
+                }
+                with open(Path(output_dir) / "cameras.json", "w") as json_file:
+                    json.dump(cams, json_file)
+
         except Exception as e:
             print(f"Warning: Failed to save PLY: {e}")
+
 
 
 # =============================================================================
@@ -1282,6 +1300,13 @@ def parse_args():
         help="Save Gaussians as PLY file",
     )
     parser.add_argument(
+        "--align_ply_to_view_idx",
+        type=int,
+        default=None,
+        help="Make given view idx identity camera for saved PLY file."
+             "Note: view-dependent SH coefficients will be incorrect after alignment.",
+    )
+    parser.add_argument(
         "--render_chunk_size",
         type=int,
         default=10,
@@ -1479,6 +1504,7 @@ def run_scene(args, scene_path, scene_name, output_dir,
         visualization_dump=visualization_dump,
         rendered_depth=rendered_depth,
         max_save_images=args.max_save_images,
+        align_ply_to_view_idx=args.align_ply_to_view_idx,
     )
 
     # Render smooth video from all scene poses

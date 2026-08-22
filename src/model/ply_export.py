@@ -1,3 +1,4 @@
+from typing import Optional
 from pathlib import Path
 
 import numpy as np
@@ -25,42 +26,53 @@ def construct_list_of_attributes(num_rest: int) -> list[str]:
 
 
 def export_ply(
-    extrinsics: Float[Tensor, "4 4"],
+    extrinsics: Float[Tensor, "v 4 4"],
     means: Float[Tensor, "gaussian 3"],
     scales: Float[Tensor, "gaussian 3"],
     rotations: Float[Tensor, "gaussian 4"],
     harmonics: Float[Tensor, "gaussian 3 d_sh"],
     opacities: Float[Tensor, " gaussian"],
     path: Path,
-    align_to_view: bool = True,  # whether to align world space to the view space (camera space) of the extrinsics
+    align_idx: Optional[int] = None,  # index of view to use as identity cam
     save_gaussian_npz: bool = False,
 ):
-    if align_to_view:
-        view_rotation = extrinsics[:3, :3].inverse()
-        # Apply the rotation to the means (Gaussian positions).
-        means = einsum(view_rotation, means, "i j, ... j -> ... i")
+    # model returns rotations in camera space for each view
+    # first convert all rotations to world space
+    v = extrinsics.shape[0]
+    c2w = extrinsics.detach().cpu().numpy()
+    rotations = rearrange(rotations, "(v hw) x -> v hw x", v=v)
+    rotations_mat = R.from_quat(rotations.detach().cpu().numpy()).as_matrix()
+    rotations_mat = c2w[:, None, :3, :3] @ rotations_mat
+    rotations_mat = rearrange(rotations_mat, "v hw x y -> (v hw) x y")
 
-        # Apply the rotation to the Gaussian rotations.
-        rotations = R.from_quat(rotations.detach().cpu().numpy()).as_matrix()
-        rotations = view_rotation.detach().cpu().numpy() @ rotations
-        rotations = R.from_matrix(rotations).as_quat()
-        x, y, z, w = rearrange(rotations, "g xyzw -> xyzw g")
-        rotations = np.stack((w, x, y, z), axis=-1)
-    else:
-        rotations = rotations.detach().cpu().numpy()
+    means_np = means.detach().cpu().numpy()
+
+    if align_idx is not None:
+        w2c = np.linalg.inv(c2w[align_idx])
+
+        # apply w2c rotation and translation to gaussian means
+        means_np_hom = np.concatenate([means_np, np.ones_like(means_np[:, :1])], axis=-1)
+        means_np = (w2c @ means_np_hom.T).T[:, :3]
+
+        # apply w2c rotation to the gaussian rotations
+        rotations_mat = w2c[:3, :3] @ rotations_mat
+
+        # note: SH coefficients will now be incorrect for updated world coordinate space
+
+    rotations_quat = R.from_matrix(rotations_mat).as_quat(scalar_first=True)
 
     num_rest = 3 * (harmonics.shape[-1] - 1)
 
     dtype_full = [(attribute, "f4") for attribute in construct_list_of_attributes(num_rest)]
     elements = np.empty(means.shape[0], dtype=dtype_full)
     attributes = (
-        means.detach().cpu().numpy(),
+        means_np,
         torch.zeros_like(means).detach().cpu().numpy(),
         harmonics[..., 0].detach().cpu().contiguous().numpy(),
         harmonics[..., 1:].flatten(start_dim=1).detach().cpu().contiguous().numpy(),
         torch.logit(opacities[..., None]).detach().cpu().numpy(),
         scales.log().detach().cpu().numpy(),
-        rotations,
+        rotations_quat,
     )
 
     if save_gaussian_npz:
@@ -119,30 +131,27 @@ def save_gaussian_ply(gaussians, visualization_dump, example, save_path,
     if save_all_gaussians:
         world_rotations = gaussians.rotations[0]
         export_ply(
-            example["context"]["extrinsics"][0, v//2],
+            example["context"]["extrinsics"][0],
             gaussians.means[0],
             gaussians.scales[0],
             world_rotations,
             gaussians.harmonics[0],
             gaussians.opacities[0],
             save_path,
-            align_to_view=not no_align_to_view,
+            align_idx=None if no_align_to_view else v // 2,
             save_gaussian_npz=save_gaussian_npz,
         )
     else:
         world_rotations = trim(gaussians.rotations)[0]
 
-        # Align the viewpoint to the middle frame
         export_ply(
-            example["context"]["extrinsics"][0, v//2],
+            example["context"]["extrinsics"][0],
             trim(gaussians.means)[0],
             trim(gaussians.scales)[0],
             world_rotations,
             trim(gaussians.harmonics)[0],
             trim(gaussians.opacities)[0],
             save_path,
-            align_to_view=not no_align_to_view,
+            align_idx=None if no_align_to_view else v // 2,
             save_gaussian_npz=save_gaussian_npz,
         )
-
-
