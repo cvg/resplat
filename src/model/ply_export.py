@@ -34,14 +34,37 @@ def export_ply(
     path: Path,
     align_to_view: bool = True,  # whether to align world space to the view space (camera space) of the extrinsics
     save_gaussian_npz: bool = False,
+    covariances: Float[Tensor, "gaussian 3 3"] | None = None,
 ):
+    # `scales`/`rotations` live in each context view's camera frame, but the encoder rotates
+    # the covariances into world space (encoder_resplat.py) and the decoder renders from those
+    # (`use_covariances=True`). Exporting `rotations` directly therefore writes an orientation
+    # that is off by the source view's rotation, which differs per context view.
+    # Recover the world-space (scale, quaternion) from the covariance: Sigma = R diag(s^2) R^T.
+    if covariances is not None:
+        # Done on CPU: cuSOLVER needs a workspace allocation for batched eigh and fails with
+        # CUSOLVER_STATUS_INTERNAL_ERROR when the device is near-full, which is easy to hit
+        # right after inference. LAPACK on a batch of 3x3 matrices is cheap.
+        cov = covariances.detach().cpu().double()
+        cov = 0.5 * (cov + cov.transpose(-1, -2))  # symmetrize away numerical drift
+        eigvals, eigvecs = torch.linalg.eigh(cov)
+        scales = eigvals.clamp(min=1e-24).sqrt().to(means.device, means.dtype)
+        rot_mats = eigvecs.clone()
+        flip = torch.linalg.det(rot_mats) < 0  # keep the basis right-handed
+        rot_mats[flip, :, 0] = -rot_mats[flip, :, 0]
+        quats = R.from_matrix(rot_mats.numpy()).as_quat()  # scipy returns (x, y, z, w)
+        rotations = torch.from_numpy(quats[:, [3, 0, 1, 2]]).to(means.device, means.dtype)
+
     if align_to_view:
         view_rotation = extrinsics[:3, :3].inverse()
-        # Apply the rotation to the means (Gaussian positions).
-        means = einsum(view_rotation, means, "i j, ... j -> ... i")
+        # Map the means into the camera frame: R^-1 (x - t). The translation was previously
+        # omitted, which offsets every Gaussian by the view's camera position.
+        means = einsum(view_rotation, means - extrinsics[:3, 3], "i j, ... j -> ... i")
 
-        # Apply the rotation to the Gaussian rotations.
-        rotations = R.from_quat(rotations.detach().cpu().numpy()).as_matrix()
+        # Apply the rotation to the Gaussian rotations. Gaussian quaternions are stored as
+        # (w, x, y, z); scipy's from_quat expects (x, y, z, w), so reorder before converting.
+        rotations = rotations.detach().cpu().numpy()[..., [1, 2, 3, 0]]
+        rotations = R.from_quat(rotations).as_matrix()
         rotations = view_rotation.detach().cpu().numpy() @ rotations
         rotations = R.from_matrix(rotations).as_quat()
         x, y, z, w = rearrange(rotations, "g xyzw -> xyzw g")

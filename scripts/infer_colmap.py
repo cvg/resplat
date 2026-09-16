@@ -954,6 +954,9 @@ def save_outputs(
                 gaussians.opacities[0],
                 ply_path,
                 align_to_view=True,
+                covariances=(
+                    None if gaussians.covariances is None else gaussians.covariances[0]
+                ),
             )
             print(f"Saved Gaussian PLY to {ply_path}")
         except Exception as e:
